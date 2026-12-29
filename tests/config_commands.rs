@@ -56,6 +56,67 @@ impl Trt {
         );
         String::from_utf8(output.stdout).unwrap()
     }
+
+    fn config_error(&self, args: &[&str]) -> String {
+        let output = self.run(args);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(output.stdout.is_empty());
+        assert!(stderr.starts_with("error: "), "{stderr}");
+        assert!(
+            stderr.contains(&self.config_path.display().to_string()),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("panicked"), "{stderr}");
+        stderr
+    }
+}
+
+#[test]
+fn config_directory_is_reported_before_opening_task_storage() {
+    let trt = Trt::new();
+    std::fs::create_dir(&trt.config_path).unwrap();
+
+    let stderr = trt.config_error(&["category", "list"]);
+    assert!(stderr.contains("is a directory"), "{stderr}");
+}
+
+#[test]
+fn malformed_config_is_reported_and_left_intact() {
+    let trt = Trt::new();
+    let truncated = r#"{"default-priority":"#;
+    std::fs::write(&trt.config_path, truncated).unwrap();
+
+    for args in [
+        &["config", "list"][..],
+        &["config", "default", "default-priority"],
+        &["config", "set", "default-priority=high"],
+    ] {
+        let stderr = trt.config_error(args);
+        assert!(stderr.contains("line 1"), "{stderr}");
+        assert_eq!(
+            std::fs::read_to_string(&trt.config_path).unwrap(),
+            truncated
+        );
+    }
+}
+
+#[test]
+fn config_read_error_is_reported_before_parsing() {
+    let trt = Trt::new();
+    std::fs::write(&trt.config_path, [0xff]).unwrap();
+    let stderr = trt.config_error(&["config", "list"]);
+    assert!(stderr.contains("IO error:"), "{stderr}");
+}
+
+// Path::exists() also returns false when it cannot resolve the path. A
+// symlink loop exercises that case even when the tests are run as root.
+#[cfg(unix)]
+#[test]
+fn unresolvable_config_is_not_treated_as_missing() {
+    let trt = Trt::new();
+    std::os::unix::fs::symlink(&trt.config_path, &trt.config_path).unwrap();
+    trt.config_error(&["config", "list"]);
 }
 
 /// Parses `config list` output lines of the form `*key = value` /
