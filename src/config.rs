@@ -1,4 +1,4 @@
-use crate::models::StorageError;
+use crate::models::{StorageData, StorageError};
 use crate::storage::{config::ConfigStorage, Storage};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -14,6 +14,8 @@ pub enum ConfigError {
     InvalidConfig(String),
     #[error("Storage error: {0}")]
     Storage(String),
+    #[error("could not load config '{}': {source}", path.display())]
+    Read { path: PathBuf, source: StorageError },
     #[error("Invalid key: {0}")]
     InvalidKey(String),
 }
@@ -387,7 +389,7 @@ fn default_priority() -> Option<String> {
 }
 
 pub struct ConfigManager {
-    storage: Box<dyn Storage>,
+    storage: ConfigStorage,
 }
 
 impl ConfigManager {
@@ -395,36 +397,50 @@ impl ConfigManager {
         let config_path = if let Some(path) = config_path {
             path.to_path_buf()
         } else {
-            // Still a panic here, where `default_storage_path` returns `None`
-            // instead: with no `--config` and no config directory there is no
-            // file to open and nothing to degrade to, whereas a missing
-            // *storage* default is only one link in a fallback chain. This is
-            // also the single startup path, run once, rather than something
-            // `Config::default()` can reach from anywhere.
-            default_config_file_path().expect("Could not determine the configuration directory")
+            default_config_file_path().ok_or_else(|| {
+                ConfigError::InvalidConfig(
+                    "could not determine the configuration directory, specify --config".into(),
+                )
+            })?
         };
 
-        let storage =
-            ConfigStorage::new(&config_path).map_err(|e| ConfigError::Storage(e.to_string()))?;
-        let storage = Box::new(storage);
+        Ok(Self {
+            storage: ConfigStorage::new(config_path)?,
+        })
+    }
 
-        Ok(Self { storage })
+    fn load(&self) -> Result<StorageData, ConfigError> {
+        self.storage.load().map_err(|source| {
+            let path = self.storage.path();
+            // Reading a directory can report "access denied" on Windows.
+            // Check only on failure so a successful read needs no extra stat.
+            if matches!(source, StorageError::Io(_)) && path.is_dir() {
+                return ConfigError::InvalidConfig(format!(
+                    "'{}' is a directory, expected a config file",
+                    path.display()
+                ));
+            }
+            ConfigError::Read {
+                path: path.to_path_buf(),
+                source,
+            }
+        })
     }
 
     /// Returns the *effective* value for `key`: whatever is stored, or the
     /// documented default if nothing was ever set. This is what callers that
     /// need a usable value (like `main::open_storage`, which picks the
     /// storage backend and path) should call.
-    pub fn get(&self, key: &str) -> Option<String> {
-        let config = self.effective_config();
-        match key {
+    pub fn get(&self, key: &str) -> Result<Option<String>, ConfigError> {
+        let config = self.effective_config()?;
+        Ok(match key {
             "deleted-task-lifespan" => config.deleted_task_lifespan.map(|v| v.to_string()),
             "storage.type" => config.storage_type.map(|v| v.to_string()),
             "storage.path" => config.storage_path.map(|v| v.to_string()),
             "default-category" => config.default_category.clone(),
             "default-priority" => config.default_priority.map(|v| v.to_string()),
             _ => None,
-        }
+        })
     }
 
     /// Whether the first-run offer of the default "Home"/"Work" categories
@@ -434,8 +450,8 @@ impl ConfigManager {
     /// marker is to distinguish "nothing has ever been written here" from
     /// "the user answered", and resolving it through defaults would erase
     /// exactly that distinction.
-    pub fn default_categories_offered(&self) -> bool {
-        self.stored_config().default_categories_offered()
+    pub fn default_categories_offered(&self) -> Result<bool, ConfigError> {
+        Ok(self.stored_config()?.default_categories_offered())
     }
 
     /// Records that the first-run offer has been resolved, so no later run
@@ -447,22 +463,15 @@ impl ConfigManager {
     pub fn record_default_categories_offer(&mut self) -> Result<(), ConfigError> {
         // Load-mutate-save, like `set`, so any keys the user has already
         // stored survive.
-        let mut data = self
-            .storage
-            .load()
-            .map_err(|e| ConfigError::Storage(e.to_string()))?;
+        let mut data = self.load()?;
         data.config.default_categories_offered = Some(true);
-        self.storage
-            .save(&data)
-            .map_err(|e| ConfigError::Storage(e.to_string()))
+        self.storage.save(&data)?;
+        Ok(())
     }
 
     pub fn set(&mut self, key: &str, value: &str) -> Result<(), ConfigError> {
-        let mut data = self
-            .storage
-            .load()
-            .map_err(|e| ConfigError::Storage(e.to_string()))?;
-        let mut config = data.config.clone();
+        let mut data = self.load()?;
+        let config = &mut data.config;
 
         match key {
             "deleted-task-lifespan" => {
@@ -516,10 +525,7 @@ impl ConfigManager {
             }
         }
         config.validate()?;
-        data.config = config;
-        self.storage
-            .save(&data)
-            .map_err(|e| ConfigError::Storage(e.to_string()))?;
+        self.storage.save(&data)?;
         Ok(())
     }
 
@@ -528,7 +534,8 @@ impl ConfigManager {
         // field should make it unset (and therefore fall back to the
         // documented default again), not re-write whatever the effective
         // value happened to be.
-        let mut config = self.stored_config();
+        let mut data = self.load()?;
+        let config = &mut data.config;
         match key {
             "deleted-task-lifespan" => config.deleted_task_lifespan = None,
             "storage.type" => config.storage_type = None,
@@ -537,21 +544,19 @@ impl ConfigManager {
             "default-priority" => config.default_priority = None,
             _ => return Err(ConfigError::InvalidKey(key.to_string())),
         }
-        let mut data = self.storage.load().unwrap();
-        data.config = config;
         self.storage.save(&data)?;
         Ok(())
     }
 
-    pub fn list(&self) -> Vec<(String, String, bool)> {
+    pub fn list(&self) -> Result<Vec<(String, String, bool)>, ConfigError> {
         // "Is this a default" comes from the *stored* config (was the field
         // ever set?); the printed value comes from the *effective* config
         // (resolved through the same documented defaults as `get`). Neither
         // is hardcoded here - `default-category` legitimately prints `null`
         // simply because it has no `default_*()` helper to fall back to.
-        let stored = self.stored_config();
+        let stored = self.stored_config()?;
         let effective = stored.with_effective_defaults();
-        vec![
+        Ok(vec![
             (
                 "deleted-task-lifespan".to_string(),
                 effective
@@ -591,18 +596,18 @@ impl ConfigManager {
                     .unwrap_or_else(|| "null".to_string()),
                 stored.default_priority.is_none(),
             ),
-        ]
+        ])
     }
 
     /// The raw, on-disk config: `None` fields are genuinely unset.
-    fn stored_config(&self) -> Config {
-        self.storage.load().unwrap().config
+    fn stored_config(&self) -> Result<Config, ConfigError> {
+        Ok(self.load()?.config)
     }
 
     /// The stored config with unset fields resolved to their documented
     /// defaults.
-    fn effective_config(&self) -> Config {
-        self.stored_config().with_effective_defaults()
+    fn effective_config(&self) -> Result<Config, ConfigError> {
+        Ok(self.stored_config()?.with_effective_defaults())
     }
 }
 
@@ -612,14 +617,14 @@ mod tests {
     use tempfile::{NamedTempFile, TempDir};
 
     #[test]
-    fn test_config_manager() {
+    fn test_config_manager() -> Result<(), ConfigError> {
         let temp_dir = TempDir::new().unwrap();
         let config_path = temp_dir.path().join("config.json");
         let mut manager = ConfigManager::new(Some(config_path.as_path())).unwrap();
 
         // Test setting storage type
         assert!(manager.set("storage.type", "json").is_ok());
-        assert_eq!(manager.get("storage.type"), Some("json".to_string()));
+        assert_eq!(manager.get("storage.type")?, Some("json".to_string()));
 
         // Test setting storage path.
         //
@@ -634,7 +639,7 @@ mod tests {
             .to_string_lossy()
             .to_string();
         assert!(manager.set("storage.path", &storage_path).is_ok());
-        assert_eq!(manager.get("storage.path"), Some(storage_path));
+        assert_eq!(manager.get("storage.path")?, Some(storage_path));
 
         // Tilde expansion is part of the contract, so it keeps its own
         // assertion - against `~` itself, which resolves to the home directory
@@ -642,25 +647,26 @@ mod tests {
         // therefore exists on every platform.
         assert!(manager.set("storage.path", "~").is_ok());
         assert_eq!(
-            manager.get("storage.path"),
+            manager.get("storage.path")?,
             Some(shellexpand::tilde("~").to_string())
         );
 
         // Test setting default category
         assert!(manager.set("default-category", "work").is_ok());
-        assert_eq!(manager.get("default-category"), Some("work".to_string()));
+        assert_eq!(manager.get("default-category")?, Some("work".to_string()));
 
         // Test setting default priority
         assert!(manager.set("default-priority", "high").is_ok());
-        assert_eq!(manager.get("default-priority"), Some("high".to_string()));
+        assert_eq!(manager.get("default-priority")?, Some("high".to_string()));
 
         // Test setting deleted task lifespan
         assert!(manager.set("deleted-task-lifespan", "7").is_ok());
-        assert_eq!(manager.get("deleted-task-lifespan"), Some("7".to_string()));
+        assert_eq!(manager.get("deleted-task-lifespan")?, Some("7".to_string()));
 
         // Test unsetting values
         assert!(manager.unset("default-category").is_ok());
-        assert_eq!(manager.get("default-category"), None);
+        assert_eq!(manager.get("default-category")?, None);
+        Ok(())
     }
 
     // Previously asserted `None` for every key on a fresh config file - that
@@ -670,14 +676,15 @@ mod tests {
     // `default-category` has no documented default, so `None` there is
     // still correct.
     #[test]
-    fn test_config_manager_defaults() {
+    fn test_config_manager_defaults() -> Result<(), ConfigError> {
         let temp_file = NamedTempFile::new().unwrap();
         let manager = ConfigManager::new(Some(temp_file.path())).unwrap();
 
-        assert_eq!(manager.get("deleted-task-lifespan"), Some("0".to_string()));
-        assert_eq!(manager.get("storage.type"), Some("json".to_string()));
-        assert_eq!(manager.get("default-category"), None);
-        assert_eq!(manager.get("default-priority"), Some("medium".to_string()));
+        assert_eq!(manager.get("deleted-task-lifespan")?, Some("0".to_string()));
+        assert_eq!(manager.get("storage.type")?, Some("json".to_string()));
+        assert_eq!(manager.get("default-category")?, None);
+        assert_eq!(manager.get("default-priority")?, Some("medium".to_string()));
+        Ok(())
     }
 
     // Previously only asserted that every key reports as a default (still
@@ -685,11 +692,11 @@ mod tests {
     // which is exactly what the earlier implementation got wrong (the value
     // was `null` instead of the documented default).
     #[test]
-    fn test_config_manager_list() {
+    fn test_config_manager_list() -> Result<(), ConfigError> {
         let temp_file = NamedTempFile::new().unwrap();
         let manager = ConfigManager::new(Some(temp_file.path())).unwrap();
 
-        let list = manager.list();
+        let list = manager.list()?;
         assert_eq!(list.len(), 5);
         assert!(list.iter().all(|(_, _, is_default)| *is_default));
 
@@ -698,6 +705,7 @@ mod tests {
         assert_eq!(value_of("storage.type"), "json");
         assert_eq!(value_of("default-category"), "null");
         assert_eq!(value_of("default-priority"), "medium");
+        Ok(())
     }
 
     /// Regression test for the second, easier-to-miss half of that bug: once
@@ -707,7 +715,7 @@ mod tests {
     /// Default for Config` (without `skip_serializing_if`) passes
     /// `test_config_manager_defaults` above but fails this one.
     #[test]
-    fn test_untouched_keys_stay_default_after_a_set_and_reload() {
+    fn test_untouched_keys_stay_default_after_a_set_and_reload() -> Result<(), ConfigError> {
         let temp_file = NamedTempFile::new().unwrap();
         let config_path = temp_file.path().to_path_buf();
 
@@ -717,7 +725,7 @@ mod tests {
         // Simulate the next process invocation (e.g. `config list` running
         // after a `config set`) by loading a fresh `ConfigManager`.
         let manager = ConfigManager::new(Some(&config_path)).unwrap();
-        let list = manager.list();
+        let list = manager.list()?;
         let entry = |key: &str| list.iter().find(|(k, _, _)| k == key).unwrap().clone();
 
         let (_, value, is_default) = entry("default-priority");
@@ -735,6 +743,7 @@ mod tests {
         }
         assert_eq!(entry("deleted-task-lifespan").1, "0");
         assert_eq!(entry("storage.type").1, "json");
+        Ok(())
     }
 
     /// `Config::default()` (the documented, *effective* defaults) and
@@ -800,65 +809,68 @@ mod tests {
     /// process invocation - that persistence is the whole mechanism that
     /// stops the offer being repeated.
     #[test]
-    fn test_default_categories_offer_marker_persists() {
+    fn test_default_categories_offer_marker_persists() -> Result<(), ConfigError> {
         let temp_dir = TempDir::new().unwrap();
         let config_path = temp_dir.path().join("config.json");
 
         let mut manager = ConfigManager::new(Some(&config_path)).unwrap();
-        assert!(!manager.default_categories_offered());
+        assert!(!manager.default_categories_offered()?);
         assert!(
             !config_path.exists(),
             "merely asking must not create the config file"
         );
 
         manager.record_default_categories_offer().unwrap();
-        assert!(manager.default_categories_offered());
+        assert!(manager.default_categories_offered()?);
 
         let manager = ConfigManager::new(Some(&config_path)).unwrap();
-        assert!(manager.default_categories_offered());
+        assert!(manager.default_categories_offered()?);
+        Ok(())
     }
 
     /// The marker is bookkeeping, not a documented setting: it must not
     /// appear in `config list` (which mirrors the README's configuration
     /// table) and must not be reachable through `set` / `default`.
     #[test]
-    fn test_default_categories_offer_marker_is_not_a_user_facing_key() {
+    fn test_default_categories_offer_marker_is_not_a_user_facing_key() -> Result<(), ConfigError> {
         let temp_dir = TempDir::new().unwrap();
         let config_path = temp_dir.path().join("config.json");
 
         let mut manager = ConfigManager::new(Some(&config_path)).unwrap();
         manager.record_default_categories_offer().unwrap();
 
-        let list = manager.list();
+        let list = manager.list()?;
         assert_eq!(list.len(), 5);
         assert!(!list
             .iter()
             .any(|(key, _, _)| key.contains("default-categories")));
-        assert_eq!(manager.get("default-categories-offered"), None);
+        assert_eq!(manager.get("default-categories-offered")?, None);
         assert!(manager.set("default-categories-offered", "false").is_err());
         assert!(manager.unset("default-categories-offered").is_err());
+        Ok(())
     }
 
     /// Recording the marker must not disturb settings the user already
     /// stored, and setting a key afterwards must not wipe the marker - both
     /// halves of the load-mutate-save round trip.
     #[test]
-    fn test_recording_the_marker_preserves_other_keys_and_vice_versa() {
+    fn test_recording_the_marker_preserves_other_keys_and_vice_versa() -> Result<(), ConfigError> {
         let temp_dir = TempDir::new().unwrap();
         let config_path = temp_dir.path().join("config.json");
 
         let mut manager = ConfigManager::new(Some(&config_path)).unwrap();
         manager.set("default-priority", "high").unwrap();
         manager.record_default_categories_offer().unwrap();
-        assert_eq!(manager.get("default-priority"), Some("high".to_string()));
+        assert_eq!(manager.get("default-priority")?, Some("high".to_string()));
 
         manager.set("deleted-task-lifespan", "7").unwrap();
-        assert!(manager.default_categories_offered());
+        assert!(manager.default_categories_offered()?);
 
         let manager = ConfigManager::new(Some(&config_path)).unwrap();
-        assert!(manager.default_categories_offered());
-        assert_eq!(manager.get("default-priority"), Some("high".to_string()));
-        assert_eq!(manager.get("deleted-task-lifespan"), Some("7".to_string()));
+        assert!(manager.default_categories_offered()?);
+        assert_eq!(manager.get("default-priority")?, Some("high".to_string()));
+        assert_eq!(manager.get("deleted-task-lifespan")?, Some("7".to_string()));
+        Ok(())
     }
 
     /// The runtime creates the whole `storage.path` tree with

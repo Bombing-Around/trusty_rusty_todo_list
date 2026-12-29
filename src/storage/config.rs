@@ -1,5 +1,6 @@
 use super::{Storage, StorageError};
 use crate::config::Config;
+use crate::models::StorageData;
 use std::path::Path;
 
 #[derive(Debug)]
@@ -12,6 +13,10 @@ impl ConfigStorage {
         Ok(Self {
             path: path.as_ref().to_path_buf(),
         })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 }
 
@@ -39,48 +44,22 @@ impl Storage for ConfigStorage {
         Ok(())
     }
 
-    fn load(&self) -> Result<crate::models::StorageData, StorageError> {
-        // No config file (fresh install) means nothing has been stored yet -
-        // that's `Config::unset()`, not `Config::default()`. Returning the
-        // resolved documented defaults here would make every field look
-        // "explicitly set", and `config list` would lose the ability to
-        // print the `*` markers that distinguish a default from a real
-        // value.
-        if !self.path.exists() {
-            return Ok(crate::models::StorageData {
-                version: 1,
-                tasks: Vec::new(),
-                categories: Vec::new(),
-                config: Config::unset(),
-                current_category: None,
-                last_sync: chrono::Utc::now(),
-            });
+    fn load(&self) -> Result<StorageData, StorageError> {
+        // Only a missing or empty file means nothing has been stored yet.
+        // Path::exists() would also hide errors searching a parent directory.
+        let contents = match std::fs::read_to_string(&self.path) {
+            Ok(contents) => contents,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(StorageData::new()),
+            Err(e) => return Err(e.into()),
+        };
+
+        // StorageData::new() uses Config::unset(), preserving the distinction
+        // between defaults and explicit settings in `config list`.
+        let mut data = StorageData::new();
+        if !contents.trim().is_empty() {
+            data.config = serde_json::from_str(&contents)?;
         }
-
-        let contents = std::fs::read_to_string(&self.path)?;
-
-        // An empty file is the same "nothing stored yet" case as a missing
-        // one.
-        if contents.trim().is_empty() {
-            return Ok(crate::models::StorageData {
-                version: 1,
-                tasks: Vec::new(),
-                categories: Vec::new(),
-                config: Config::unset(),
-                current_category: None,
-                last_sync: chrono::Utc::now(),
-            });
-        }
-
-        let config: Config = serde_json::from_str(&contents)?;
-        Ok(crate::models::StorageData {
-            version: 1,
-            tasks: Vec::new(),
-            categories: Vec::new(),
-            config,
-            current_category: None,
-            last_sync: chrono::Utc::now(),
-        })
+        Ok(data)
     }
 }
 

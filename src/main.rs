@@ -175,7 +175,7 @@ fn run() -> Result<(), CliError> {
                 println!("Configuration reset to default");
             }
             ConfigCommands::List => {
-                let configs = config_manager.list();
+                let configs = config_manager.list()?;
                 for (key, value, is_default) in configs {
                     println!("{}{} = {}", if is_default { "*" } else { " " }, key, value);
                 }
@@ -276,7 +276,7 @@ fn offer_default_categories(
     config_manager: &mut ConfigManager,
     prompter: &mut dyn Prompter,
 ) -> Result<(), CliError> {
-    if config_manager.default_categories_offered() {
+    if config_manager.default_categories_offered()? {
         return Ok(());
     }
 
@@ -338,7 +338,7 @@ fn open_storage(config_manager: &ConfigManager) -> Result<Box<dyn Storage>, CliE
 /// value rather than silently assumed.
 fn configured_storage_type(config_manager: &ConfigManager) -> Result<StorageType, CliError> {
     let value = config_manager
-        .get("storage.type")
+        .get("storage.type")?
         .unwrap_or_else(|| "json".to_string());
     StorageType::parse(&value).ok_or(CliError::UnknownStorageType(value))
 }
@@ -351,7 +351,7 @@ fn configured_storage_type(config_manager: &ConfigManager) -> Result<StorageType
 /// function), and a second, independent spelling of it is how the Unix-only
 /// shape survived in three places at once.
 fn storage_dir(config_manager: &ConfigManager) -> Result<PathBuf, CliError> {
-    match config_manager.get("storage.path") {
+    match config_manager.get("storage.path")? {
         Some(path) => Ok(PathBuf::from(shellexpand::tilde(&path).as_ref())),
         None => config::config_root().ok_or(CliError::NoConfigDirectory),
     }
@@ -512,7 +512,7 @@ fn purge_expired_deleted_tasks(
     config_manager: &ConfigManager,
 ) -> Result<(), CliError> {
     let threshold = config_manager
-        .get("deleted-task-lifespan")
+        .get("deleted-task-lifespan")?
         .and_then(|v| v.parse::<u32>().ok());
 
     if let Some(threshold) = threshold {
@@ -821,7 +821,7 @@ fn resolve_description_update(description: Option<String>, clear: bool) -> Optio
 /// to nothing.
 fn resolve_default_priority(config_manager: &ConfigManager) -> Result<Priority, CliError> {
     let value = config_manager
-        .get("default-priority")
+        .get("default-priority")?
         .unwrap_or_else(|| "medium".to_string());
     Ok(Priority::from_str(&value)?)
 }
@@ -855,7 +855,7 @@ fn carry_default_category_across_rename(
     old_name: &str,
     new_name: &str,
 ) -> Result<(), CliError> {
-    if let Some(configured) = config_manager.get("default-category") {
+    if let Some(configured) = config_manager.get("default-category")? {
         if configured.eq_ignore_ascii_case(old_name) {
             config_manager.set("default-category", new_name)?;
             println!("Updated config 'default-category' to '{}'", new_name);
@@ -924,7 +924,7 @@ fn resolve_add_category(
     //    resolve - a failure we can report. `ConfigManager::get` returns the
     //    effective value, and `default-category` has no documented default, so
     //    `None` here genuinely means "the user never set one".
-    if let Some(reference) = config_manager.get("default-category") {
+    if let Some(reference) = config_manager.get("default-category")? {
         return resolve_category(category_manager, &reference)
             .map(|category| category.id)
             .map_err(|_| CliError::UnresolvableDefaultCategory(reference));
